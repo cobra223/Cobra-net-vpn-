@@ -1,0 +1,40 @@
+# Extrait le code utile de v2rayNG dans un ZIP à envoyer à Claude.
+# À placer dans le dépôt sous : .github/workflows/extract-source.yml
+# Lancement : onglet Actions > "Extraire le code v2rayNG" > Run workflow
+
+name: Extraire le code v2rayNG
+
+on:
+  workflow_dispatch:
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cloner v2rayNG
+        run: git clone --depth 1 https://github.com/2dust/v2rayNG.git src
+
+      - name: Préparer le ZIP
+        run: |
+          mkdir out
+          R=$(dirname "$(find src -name gradlew | head -1)")
+          echo "Projet: $R"
+          cp -r "$R/app/src/main/java" out/java
+          cp "$R/app/src/main/AndroidManifest.xml" out/
+          cp "$R/app/build.gradle.kts" out/ 2>/dev/null || cp "$R/app/build.gradle" out/
+          cp "$R/gradle/libs.versions.toml" out/ 2>/dev/null || true
+          cp "$R/app/src/main/res/values/strings.xml" out/
+          cp "$R/app/src/main/res/values/colors.xml" out/ 2>/dev/null || true
+          find "$R/app/src/main/res" -maxdepth 1 -type d | sed 's#.*/##' > out/res-dirs.txt
+          cp src/.github/workflows/build.yml out/upstream-build.yml 2>/dev/null || true
+          find out -type f | head -400 > out/FILES.txt
+          cd out && zip -r ../v2rayng-source.zip . > /dev/null
+          ls -la ../v2rayng-source.zip
+
+      - name: Publier
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2rayng-source
+          path: v2rayng-source.zip
+          if-no-files-found: error
+          
