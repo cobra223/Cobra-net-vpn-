@@ -50,7 +50,10 @@ jobs:
       - name: Rebrand COBRA NET VPN
         run: |
           cd "$ROOT/app"
-          find src/main/res -name strings.xml -exec sed -i 's#<string name="app_name">[^<]*</string>#<string name="app_name">COBRA NET VPN</string>#' {} +
+          find src -path '*/res/values*' -name '*.xml' -exec sed -i -E 's#(<string[^>]*name="app_name"[^>]*>)[^<]*(</string>)#\1COBRA NET VPN\2#' {} +
+          sed -i -E 's#android:label="[^@"][^"]*"#android:label="COBRA NET VPN"#g' src/main/AndroidManifest.xml
+          grep -rn 'name="app_name"' src/main/res/values/ || true
+          grep -n 'android:label' src/main/AndroidManifest.xml || true
           for f in build.gradle build.gradle.kts; do
             [ -f "$f" ] && sed -i -E 's/applicationId( ?=)? ?"com\.v2ray\.ang"/applicationId\1 "com.cobratech.cobranetvpn"/' "$f"
           done
@@ -71,4 +74,3 @@ jobs:
           name: COBRA-NET-VPN-apk
           path: src/**/*.apk
           if-no-files-found: error
-          
