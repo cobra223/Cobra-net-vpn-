@@ -29,6 +29,8 @@ jobs:
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
             <application android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="COBRA NET VPN" android:theme="@android:style/Theme.DeviceDefault.NoActionBar" android:allowBackup="false" android:extractNativeLibs="true">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
@@ -543,6 +545,8 @@ jobs:
             static volatile boolean connecting = false;
             static volatile long baseRx = 0, baseTx = 0;
             static volatile CobraVpnService inst;
+            static volatile boolean locked = false;
+            private android.os.PowerManager.WakeLock wl;
             private ParcelFileDescriptor pfd;
             private CoreController core;
             private boolean inited = false;
@@ -559,6 +563,7 @@ jobs:
               if (raw == null) { stopSelf(); return START_NOT_STICKY; }
               curRaw = raw;
               fromKey = intent.getBooleanExtra("fromKey", false);
+              locked = intent.getBooleanExtra("locked", false);
               foreground();
               inst = this;
               XrayConfig.logPath = new java.io.File(getFilesDir(), "xray.log").getAbsolutePath();
@@ -567,7 +572,7 @@ jobs:
               statusText = "Connexion en cours…";
               connecting = true;
               new Thread(() -> begin(s)).start();
-              return START_NOT_STICKY;
+              return START_REDELIVER_INTENT;
             }
 
             private void foreground() {
@@ -601,12 +606,18 @@ jobs:
                 baseRx = TrafficStats.getUidRxBytes(android.os.Process.myUid());
                 baseTx = TrafficStats.getUidTxBytes(android.os.Process.myUid());
                 connecting = false;
+                try {
+                  android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                  wl = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "cobranet:vpn");
+                  wl.setReferenceCounted(false);
+                  wl.acquire();
+                } catch (Throwable t) { }
                 reported = 0;
                 failures = 0;
                 new Thread(() -> { try { Thread.sleep(5000); } catch (Exception e) { } if (s == session && running) probeNow(); }).start();
                 guard(s);
               } catch (Throwable t) {
-                shutdown("Échec de connexion : " + t.getMessage());
+                shutdown(locked ? "Échec de connexion." : "Échec de connexion : " + t.getMessage());
               }
             }
 
@@ -685,8 +696,7 @@ jobs:
                       failures = 0;
                     } catch (Throwable t) {
                       failures++;
-                      statusText = "Test internet en échec (" + brief(t.getMessage()) + ") : nouvelle tentative…";
-                      if (failures >= 4) { failures = 0; statusText = "Reconnexion…"; establishAndStart(); }
+                      statusText = locked ? "Test internet en échec : nouvelle tentative…" : "Test internet en échec (" + brief(t.getMessage()) + ") : nouvelle tentative…";
                     }
                   }
                   if (n % 6 == 0 && fromKey) usage();
@@ -748,6 +758,7 @@ jobs:
 
             private void shutdown(String err) {
               session++;
+              releaseWl();
               synchronized (this) {
                 running = false;
                 try { if (core != null) core.stopLoop(); } catch (Throwable t) { }
@@ -764,8 +775,11 @@ jobs:
 
             @Override public void onRevoke() { shutdown(null); super.onRevoke(); }
 
+            private void releaseWl() { try { if (wl != null && wl.isHeld()) wl.release(); } catch (Throwable t) { } wl = null; }
+
             @Override public void onDestroy() {
               session++;
+              releaseWl();
               running = false;
               try { if (core != null) core.stopLoop(); } catch (Throwable t) { }
               try { if (pfd != null) pfd.close(); } catch (Throwable t) { }
@@ -789,7 +803,7 @@ jobs:
                 statusText = "Connecté · " + ms + " ms";
                 failures = 0;
               } catch (Throwable t) {
-                statusText = "Connecté, mais pas d'accès internet : " + brief(t.getMessage());
+                statusText = locked ? "Connecté, mais pas d'accès internet." : "Connecté, mais pas d'accès internet : " + brief(t.getMessage());
               }
             }
 
@@ -800,6 +814,7 @@ jobs:
 
             static String runProbe() {
               CobraVpnService s = inst;
+              if (locked) return "masqué (config verrouillée)";
               if (s == null || s.core == null || !running) return "VPN inactif";
               try {
                 long ms = s.core.measureDelay("https://www.gstatic.com/generate_204");
@@ -808,6 +823,7 @@ jobs:
             }
 
             static String logTail(android.content.Context c) {
+              if (locked) return "(masqué : config verrouillée)";
               try {
                 java.io.File f = new java.io.File(c.getFilesDir(), "xray.log");
                 if (!f.exists()) return "(aucun journal)";
@@ -868,7 +884,10 @@ jobs:
             LinearLayout list, pageHome, pageCfg, pageKey;
             TextView[] navItems = new TextView[3];
             String pendingRaw = "";
-            boolean pendingFromKey = false;
+            boolean pendingFromKey = false, pendingLocked = false;
+            static boolean registered = false;
+            static final String APPKEY = "cnv-7f3a9c1e5b84d2a6-cobra-tech-2026";
+            static final String NOSUB_MSG = "Aucun abonnement actif pour cet appareil. Touche Partager pour envoyer ton Device ID à l'administrateur, puis réessaie.";
             volatile String keyErr = null;
             final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
             final Runnable tick = new Runnable() {
@@ -1021,6 +1040,9 @@ jobs:
               Button cp1 = btn("Copier", BG, CYAN);
               cp1.setOnClickListener(v -> copyId());
               drow.addView(cp1);
+              Button sh1 = btn("Partager", BLUE, WHITE);
+              sh1.setOnClickListener(v -> shareId());
+              drow.addView(sh1);
               dc.addView(drow);
               pageHome.addView(dc);
 
@@ -1103,6 +1125,9 @@ jobs:
               pageKey = vbox();
               LinearLayout kc = card();
               kc.addView(tv("Activer une clé d'accès", 16, WHITE, true));
+              TextView tip = tv("Si ton administrateur a activé ton appareil, tu n'as rien à saisir : touche Démarrer sur l'accueil.", 12, MUTED, false);
+              tip.setPadding(0, dp(4), 0, 0);
+              kc.addView(tip);
               keyIn = new EditText(this);
               keyIn.setHint("CNV-XXXX-XXXX-XXXX-XXXX");
               keyIn.setHintTextColor(MUTED);
@@ -1118,6 +1143,9 @@ jobs:
               Button actBtn = btn("Activer", BLUE, WHITE);
               actBtn.setOnClickListener(v -> activate());
               kc.addView(actBtn);
+              Button fileBtn = btn("Importer un fichier .cnv", BG, CYAN);
+              fileBtn.setOnClickListener(v -> pickFile());
+              kc.addView(fileBtn);
               keyStatus = tv("", 13, MUTED, false);
               keyStatus.setPadding(0, dp(8), 0, 0);
               kc.addView(keyStatus);
@@ -1158,6 +1186,7 @@ jobs:
               show(0);
               refresh();
               refreshHome();
+              registerDevice();
             }
 
             void show(int i) {
@@ -1189,6 +1218,7 @@ jobs:
 
             void refreshHome() {
               boolean r = CobraVpnService.running, c = CobraVpnService.connecting;
+              if (r) askBattery();
               power.setState(r ? 2 : c ? 1 : 0);
               stateTv.setText(r ? "Vous êtes connecté" : c ? "Connexion en cours…" : "Déconnecté");
               subTv.setText((r || c) ? CobraVpnService.statusText : "Touche le bouton pour te connecter");
@@ -1203,12 +1233,12 @@ jobs:
               JSONArray a = load();
               int sel = sp.getInt("sel", 0);
               JSONObject o = sel < a.length() ? a.optJSONObject(sel) : null;
-              cfgLine.setText(o == null ? "Aucune config : active ta clé" : "Config : " + o.optString("name"));
+              cfgLine.setText(o == null ? "Pas encore d'abonnement : touche Partager pour envoyer ton Device ID" : "Config : " + o.optString("name"));
               String ks = sp.getString("keyinfo", null);
               if (ks == null) {
                 planTitle.setText("Aucun forfait");
                 planBig.setText("—");
-                planSub.setText("Active une clé pour voir ton forfait.");
+                planSub.setText("Envoie ton Device ID à l'administrateur : il active ton abonnement, puis touche le bouton pour te connecter.");
                 setBar(0f);
                 return;
               }
@@ -1421,9 +1451,13 @@ jobs:
                 row.setLayoutParams(lp);
                 LinearLayout col = vbox();
                 col.addView(tv((idx == sel ? "✓ " : "") + o.optString("name"), 16, WHITE, true));
-                col.addView(tv(o.optString("proto").toUpperCase() + " · " + o.optString("host") + ":" + o.optString("port"), 13, CYAN, false));
-                String dd = o.optString("detail");
-                if (dd.length() > 0) col.addView(tv(dd, 12, MUTED, false));
+                if (o.optBoolean("locked")) {
+                  col.addView(tv("Config verrouillée", 13, CYAN, false));
+                } else {
+                  col.addView(tv(o.optString("proto").toUpperCase() + " · " + o.optString("host") + ":" + o.optString("port"), 13, CYAN, false));
+                  String dd = o.optString("detail");
+                  if (dd.length() > 0) col.addView(tv(dd, 12, MUTED, false));
+                }
                 row.addView(col, new LinearLayout.LayoutParams(0, -2, 1f));
                 list.addView(row);
               }
@@ -1474,7 +1508,7 @@ jobs:
                     }
                     save(a);
                     saveInfo(j);
-                    sp.edit().putString("keyhash", sha256(key)).apply();
+                    sp.edit().putString("keyhash", sha256(key)).putString("mode", "key").apply();
                     res = "Clé activée : " + ok + " config(s) ajoutée(s).\n";
                   }
                 } catch (Exception e) {
@@ -1515,6 +1549,56 @@ jobs:
               } catch (Exception e) { return null; }
             }
 
+            String mode() {
+              String m = sp.getString("mode", "");
+              if (m.isEmpty() && sp.getString("keyhash", null) != null) m = "key";
+              return m;
+            }
+
+            // Abonnement activé en ligne pour cet appareil (aucune clé, aucun fichier) :
+            // renvoie null si OK, "NET" sans réseau, "NOSUB" si rien n'est activé, sinon le message de refus.
+            String syncDevice() {
+              try {
+                String key = "DEV-" + sp.getString("device", "");
+                JSONObject b = new JSONObject();
+                b.put("p_key_hash", sha256(key));
+                b.put("p_device_id", sp.getString("device", ""));
+                String[] r = rpc("redeem_key", b, 7000);
+                int code = Integer.parseInt(r[0]);
+                if (code >= 400) {
+                  String m = new JSONObject(r[1]).optString("message");
+                  if (m.equals("invalid_key")) return "NOSUB";
+                  return "Abonnement refusé : " + friendly(m);
+                }
+                JSONObject j = new JSONObject(r[1]);
+                String links = decrypt(key, j.getString("encrypted_payload"));
+                JSONArray a = new JSONArray();
+                for (String p : payloadItems(links)) {
+                  if (p.isEmpty() || hasRaw(a, p)) continue;
+                  try { JSONObject o = parse(p); o.put("fromKey", true); a.put(o); } catch (Exception e) { }
+                }
+                int oldSel = sp.getInt("sel", 0);
+                save(a);
+                saveInfo(j);
+                sp.edit().putString("keyhash", sha256(key)).putString("mode", "device").putInt("sel", oldSel < a.length() ? oldSel : 0).apply();
+                return null;
+              } catch (java.io.IOException e) {
+                return "NET";
+              } catch (Exception e) {
+                return "Abonnement illisible : mets l'appli à jour.";
+              }
+            }
+
+            String fileCheck() {
+              long now = System.currentTimeMillis();
+              long tmax = sp.getLong("tmax", 0);
+              if (now < tmax - 86400000L) return "La date du téléphone est incorrecte.";
+              sp.edit().putLong("tmax", Math.max(now, tmax)).apply();
+              long exp = sp.getLong("fileExp", 0);
+              if (exp > 0 && now > exp) return "Ce fichier a expiré.";
+              return null;
+            }
+
             void toggleVpn() {
               if (CobraVpnService.running || CobraVpnService.connecting) {
                 Intent s = new Intent(this, CobraVpnService.class);
@@ -1522,30 +1606,57 @@ jobs:
                 startService(s);
                 return;
               }
-              JSONArray a = load();
-              int sel = sp.getInt("sel", 0);
-              if (a.length() == 0 || sel >= a.length()) { msg.setText("Active d'abord ta clé."); show(2); return; }
-              final JSONObject o = a.optJSONObject(sel);
-              pendingRaw = o.optString("raw");
-              pendingFromKey = o.optBoolean("fromKey");
-              keyErr = null;
-              msg.setText("");
-              Intent p = android.net.VpnService.prepare(this);
-              if (p != null) startActivityForResult(p, 7); else launchVpn();
-              if (o.optBoolean("fromKey")) {
-                // la clé est vérifiée pendant que le tunnel démarre ; si elle est refusée, on coupe aussitôt
-                new Thread(() -> {
-                  final String err = checkKey();
-                  if (err == null) return;
-                  keyErr = err;
-                  runOnUiThread(() -> {
-                    Intent s = new Intent(this, CobraVpnService.class);
-                    s.setAction("STOP");
-                    startService(s);
-                    msg.setText(err);
-                  });
-                }).start();
-              }
+              final String mode = mode();
+              final boolean noCfg = load().length() == 0;
+              msg.setText(mode.equals("key") ? "" : "Connexion…");
+              new Thread(() -> {
+                String err = null;
+                if (mode.equals("file")) {
+                  err = fileCheck();
+                } else if (!mode.equals("key")) {
+                  String r = syncDevice();
+                  if (r == null) {
+                    err = null;
+                  } else if (r.equals("NET")) {
+                    if (noCfg) err = "Pas de connexion internet : impossible de récupérer ton abonnement.";
+                  } else if (r.equals("NOSUB")) {
+                    err = noCfg ? NOSUB_MSG : "Ton abonnement n'est plus actif. Contacte l'administrateur.";
+                  } else {
+                    err = r;
+                  }
+                }
+                final String fe = err;
+                runOnUiThread(() -> {
+                  refresh();
+                  refreshHome();
+                  if (fe != null) { msg.setText(fe); show(0); return; }
+                  JSONArray a = load();
+                  int sel = sp.getInt("sel", 0);
+                  if (a.length() == 0 || sel >= a.length()) { msg.setText("Aucune config disponible."); return; }
+                  final JSONObject o = a.optJSONObject(sel);
+                  pendingRaw = o.optString("raw");
+                  pendingFromKey = o.optBoolean("fromKey");
+                  pendingLocked = o.optBoolean("locked");
+                  keyErr = null;
+                  msg.setText("");
+                  Intent p = android.net.VpnService.prepare(this);
+                  if (p != null) startActivityForResult(p, 7); else launchVpn();
+                  if (mode.equals("key") && o.optBoolean("fromKey")) {
+                    // clé saisie à la main : vérifiée pendant que le tunnel démarre ; si elle est refusée, on coupe aussitôt
+                    new Thread(() -> {
+                      final String e2 = checkKey();
+                      if (e2 == null) return;
+                      keyErr = e2;
+                      runOnUiThread(() -> {
+                        Intent s2 = new Intent(this, CobraVpnService.class);
+                        s2.setAction("STOP");
+                        startService(s2);
+                        msg.setText(e2);
+                      });
+                    }).start();
+                  }
+                });
+              }).start();
             }
 
             void launchVpn() {
@@ -1554,12 +1665,14 @@ jobs:
               i.setAction("START");
               i.putExtra("raw", pendingRaw);
               i.putExtra("fromKey", pendingFromKey);
+              i.putExtra("locked", pendingLocked);
               startService(i);
             }
 
             @Override
             protected void onActivityResult(int rq, int rs, Intent d) {
               if (rq == 7 && rs == RESULT_OK) launchVpn();
+              if (rq == 9 && rs == RESULT_OK && d != null && d.getData() != null) readCnv(d.getData());
             }
 
             String httpTest() {
@@ -1589,6 +1702,148 @@ jobs:
                 runOnUiThread(() -> diagTv.setText(r));
               }).start();
             }
+
+            String[] rpc(String fn, JSONObject body, int ms) throws Exception {
+              java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(SB + "/rest/v1/rpc/" + fn).openConnection();
+              c.setRequestMethod("POST");
+              c.setConnectTimeout(ms);
+              c.setReadTimeout(ms);
+              c.setDoOutput(true);
+              c.setRequestProperty("apikey", AK);
+              c.setRequestProperty("Authorization", "Bearer " + AK);
+              c.setRequestProperty("Content-Type", "application/json");
+              c.getOutputStream().write(body.toString().getBytes("UTF-8"));
+              int code = c.getResponseCode();
+              java.io.InputStream is = code < 400 ? c.getInputStream() : c.getErrorStream();
+              java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+              byte[] buf = new byte[4096];
+              int n;
+              while ((n = is.read(buf)) > 0) bo.write(buf, 0, n);
+              return new String[]{String.valueOf(code), bo.toString("UTF-8")};
+            }
+
+            // Signale l'appareil au panel (il apparaît dans « Appareils en attente »).
+            void registerDevice() {
+              if (registered) return;
+              registered = true;
+              new Thread(() -> {
+                try {
+                  JSONObject b = new JSONObject();
+                  b.put("p_device_id", sp.getString("device", ""));
+                  b.put("p_name", (android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL).trim());
+                  rpc("register_device", b, 8000);
+                } catch (Exception e) { registered = false; }
+              }).start();
+            }
+
+            void shareId() {
+              Intent i = new Intent(Intent.ACTION_SEND);
+              i.setType("text/plain");
+              i.putExtra(Intent.EXTRA_TEXT, "Mon Device ID COBRA NET : " + sp.getString("device", ""));
+              startActivity(Intent.createChooser(i, "Envoyer mon Device ID"));
+            }
+
+            void askBattery() {
+              if (android.os.Build.VERSION.SDK_INT < 23 || sp.getInt("batt", 0) != 0) return;
+              sp.edit().putInt("batt", 1).apply();
+              try {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+                new android.app.AlertDialog.Builder(this)
+                    .setTitle("Éviter les coupures")
+                    .setMessage("Pour que le VPN ne soit pas coupé quand l'écran s'éteint, autorise COBRA NET à fonctionner en arrière-plan sans restriction de batterie.")
+                    .setPositiveButton("Autoriser", (d, w) -> {
+                      try {
+                        Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                        i.setData(android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                      } catch (Exception e) { }
+                    })
+                    .setNegativeButton("Plus tard", null)
+                    .show();
+              } catch (Exception e) { }
+            }
+
+            // ---------- fichiers .cnv (chiffrés, verrouillés, avec durée) ----------
+
+            void pickFile() {
+              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+              i.addCategory(Intent.CATEGORY_OPENABLE);
+              i.setType("*/*");
+              startActivityForResult(i, 9);
+            }
+
+            void readCnv(final android.net.Uri u) {
+              new Thread(() -> {
+                try {
+                  java.io.InputStream is = getContentResolver().openInputStream(u);
+                  java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                  byte[] buf = new byte[4096];
+                  int n;
+                  while ((n = is.read(buf)) > 0 && bo.size() < 2000000) bo.write(buf, 0, n);
+                  is.close();
+                  final String t = bo.toString("UTF-8").trim();
+                  runOnUiThread(() -> importCnv(t));
+                } catch (Exception e) {
+                  runOnUiThread(() -> keyStatus.setText("Fichier illisible."));
+                }
+              }).start();
+            }
+
+            void importCnv(String t) {
+              boolean pw;
+              if (t.startsWith("CNV1P:")) pw = true;
+              else if (t.startsWith("CNV1:")) pw = false;
+              else { keyStatus.setText("Ce n'est pas un fichier COBRA NET valide."); return; }
+              final String body = t.substring(t.indexOf(':') + 1).trim();
+              if (!pw) { finishCnv(body, ""); return; }
+              final EditText e = new EditText(this);
+              e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+              new android.app.AlertDialog.Builder(this)
+                  .setTitle("Mot de passe du fichier")
+                  .setView(e)
+                  .setPositiveButton("Valider", (d, w) -> finishCnv(body, e.getText().toString()))
+                  .setNegativeButton("Annuler", null)
+                  .show();
+            }
+
+            void finishCnv(String body, String pw) {
+              try {
+                String plain = decrypt(APPKEY + (pw.isEmpty() ? "" : ":" + pw), body);
+                JSONObject j = new JSONObject(plain);
+                long exp = j.optLong("exp", 0);
+                String dev = j.isNull("dev") ? "" : j.optString("dev");
+                if (!dev.isEmpty() && !dev.equals(sp.getString("device", ""))) { keyStatus.setText("Ce fichier est verrouillé pour un autre appareil."); return; }
+                long now = System.currentTimeMillis();
+                if (exp > 0 && now > exp) { keyStatus.setText("Ce fichier a expiré."); return; }
+                JSONArray items = j.getJSONArray("items");
+                JSONArray a = new JSONArray();
+                int ok = 0;
+                for (int i = 0; i < items.length(); i++) {
+                  Object x = items.get(i);
+                  String p = x instanceof JSONObject ? x.toString() : String.valueOf(x);
+                  try { JSONObject o = parse(p); o.put("locked", true); a.put(o); ok++; } catch (Exception e2) { }
+                }
+                if (ok == 0) { keyStatus.setText("Ce fichier ne contient aucune config."); return; }
+                save(a);
+                JSONObject inf = new JSONObject();
+                inf.put("label", j.optString("name", ""));
+                inf.put("plan", "Fichier verrouillé");
+                inf.put("days_left", exp > 0 ? (int) Math.max(0, Math.ceil((exp - now) / 86400000.0)) : 36500);
+                inf.put("devices_used", 1);
+                inf.put("max_devices", 1);
+                inf.put("data_limit_bytes", JSONObject.NULL);
+                inf.put("used_bytes", 0);
+                saveInfo(inf);
+                sp.edit().putString("mode", "file").remove("keyhash").putLong("fileExp", exp).putInt("sel", 0).apply();
+                String note = j.optString("note", "");
+                keyStatus.setText("Fichier importé : " + ok + " config(s) verrouillée(s)." + (note.isEmpty() ? "" : "\n" + note));
+                refresh();
+                refreshHome();
+              } catch (Exception e) {
+                keyStatus.setText(pw.isEmpty() ? "Fichier invalide, ou mot de passe requis." : "Mot de passe incorrect ou fichier invalide.");
+              }
+            }
           }
           __COBRA_EOF__
           cat > cobra.jks.b64 <<'__COBRA_EOF__'
@@ -1613,115 +1868,4 @@ jobs:
           rm -rf cls out apk; mkdir -p cls out apk/lib/arm64-v8a apk/lib/armeabi-v7a
           cp lib/jni/arm64-v8a/libgojni.so apk/lib/arm64-v8a/
           cp lib/jni/armeabi-v7a/libgojni.so apk/lib/armeabi-v7a/
-          "$BT/aapt2" compile --dir res -o res.zip
-          "$BT/aapt2" link -o base.apk -I "$AJ" --manifest AndroidManifest.xml --min-sdk-version 21 --target-sdk-version 33 res.zip
-          javac -encoding UTF-8 --release 8 -cp "$AJ:$LIB" -d cls $(find src -name '*.java')
-          java -cp r8.jar com.android.tools.r8.D8 --lib "$AJ" --min-api 21 --output out $(find cls -name '*.class') "$LIB"
-          cp out/classes.dex apk/
-          (cd apk && jar -uf ../base.apk classes.dex lib)
-          "$BT/zipalign" -p -f 4 base.apk aligned.apk
-          base64 -d cobra.jks.b64 > cobra.jks
-          "$BT/apksigner" sign --ks cobra.jks --ks-pass pass:cobranet123 --key-pass pass:cobranet123 --out COBRA_NET_VPN.apk aligned.apk
-          "$BT/apksigner" verify COBRA_NET_VPN.apk
-          ls -la COBRA_NET_VPN.apk
-
-      - name: Publier l'APK (onglet Releases)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "apk-${{ github.run_number }}" app/COBRA_NET_VPN.apk --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "COBRA NET VPN #${{ github.run_number }}" --notes "APK signé. Android 5 ou plus, processeurs arm64 et 32 bits." --latest
-
-      - name: Sauvegarder aussi l'APK en artefact
-        uses: actions/upload-artifact@v4
-        with:
-          name: COBRA_NET_VPN_apk
-          path: app/COBRA_NET_VPN.apk
-
-      - name: Tester les configs avec le vrai Xray (sans bloquer)
-        continue-on-error: true
-        run: |
-          set +e
-          say() { echo "$*"; echo "$*" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; }
-          mkdir -p t && cd t
-          curl -fsSL -o json.jar https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar
-          curl -fsSL -o x.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip && unzip -q -o x.zip xray
-          mkdir -p android/util cls out
-          cat > android/util/Base64.java <<'EOF3'
-          package android.util;
-          public class Base64 {
-            public static final int DEFAULT = 0, NO_PADDING = 1, NO_WRAP = 2, URL_SAFE = 8;
-            public static byte[] decode(String s, int f) { return java.util.Base64.getMimeDecoder().decode(s); }
-            public static String encodeToString(byte[] b, int f) { return java.util.Base64.getEncoder().encodeToString(b); }
-          }
-          EOF3
-          cat > T.java <<'EOF3'
-          package com.cobratech.cobranet;
-          public class T {
-            public static void main(String[] a) throws Exception {
-              XrayConfig.pins.put("example.com:443", a[0]);
-              for (int f = 0; f < 4; f++) {
-                XrayConfig.pinFormat = f;
-                for (int i = 2; i < a.length; i++) {
-                  String raw = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(a[i])), "UTF-8").trim();
-                  java.nio.file.Files.write(java.nio.file.Paths.get(a[1], new java.io.File(a[i]).getName() + ".f" + f + ".json"), XrayConfig.build(raw).getBytes("UTF-8"));
-                }
-              }
-            }
-          }
-          EOF3
-          cat > s1_json <<'EOF3'
-          {"log":{"loglevel":"warning"},"dns":{"servers":["dns.google"]},"inbounds":[{"listen":"0.0.0.0","port":"1080","protocol":"dokodemo-door","settings":{"network":"tcp,udp","followRedirect":true},"tag":"tun-inbound"},{"listen":"127.0.0.1","port":"10808","protocol":"socks","settings":{"auth":"noauth","udp":true},"tag":"socks-inbound"}],"outbounds":[{"mux":{"enabled":false},"protocol":"trojan","proxySettings":{"tag":"hunters","transportLayer":true},"settings":{"servers":[{"address":"example.com","level":8,"password":"test","port":443}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"allowInsecure":true,"serverName":"example.com"},"wsSettings":{"path":"/flash","headers":{"Host":"example.com"}}},"tag":"TROJAN"},{"domainStrategy":"AsIs","protocol":"http","settings":{"servers":[{"address":"192.0.2.10","port":8080}],"headers":{"Host":"example.com:443","Proxy-Connection":"keep-alive"}},"tag":"hunters"},{"protocol":"freedom","tag":"direct"},{"protocol":"blackhole","tag":"block"}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","protocol":["dns"],"outboundTag":"direct"},{"type":"field","inboundTag":["tun-inbound","socks-inbound"],"outboundTag":"TROJAN"}]},"policy":{"levels":{"8":{"connIdle":300,"downlinkOnly":1,"handshake":4,"uplinkOnly":1}}}}
-          EOF3
-          echo 'trojan://pass123@example.com:443?security=tls&sni=example.com&type=ws&path=%2Ft&host=example.com&allowInsecure=1#t' > s2_trojan_insecure
-          echo 'vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=tcp&security=reality&sni=www.microsoft.com&fp=chrome&pbk=7xhH4b_VkliBxGULjTY8F5j5yE9bZ0u3QmS8m3QpV1g&sid=ab12&flow=xtls-rprx-vision&encryption=none#r' > s3_vless_reality
-          echo "vmess://$(printf '{"v":"2","ps":"t","add":"example.com","port":"443","id":"b831381d-6324-4d53-ad4f-8cda48b30811","aid":"0","scy":"auto","net":"ws","type":"none","host":"example.com","path":"/ws","tls":"tls","sni":"example.com"}' | base64 -w0)" > s4_vmess_ws
-          echo 'ss://YWVzLTEyOC1nY206cGFzczEyMw==@example.com:8388#s' > s5_shadowsocks
-          echo 'vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=grpc&security=tls&serviceName=g&sni=example.com#g' > s6_vless_grpc
-          PIN=5f979a1fe2ca129e666569662c5f333c1ad909f930145a2c50cdea5635428cfe
-          javac -encoding UTF-8 -cp json.jar -d cls android/util/Base64.java ../app/src/com/cobratech/cobranet/XrayConfig.java T.java 2>&1 | grep -v warning
-          java -cp cls:json.jar com.cobratech.cobranet.T $PIN out s1_json s2_trojan_insecure s3_vless_reality s4_vmess_ws s5_shadowsocks s6_vless_grpc
-          say "Test des configs générées par l'appli avec le vrai Xray (dernière version)"
-          ./xray version | head -1 | while read l; do say "$l"; done
-          for f in 0 1 2 3; do
-            for s in s1_json s2_trojan_insecure; do
-              R=$(./xray run -test -c out/$s.f$f.json 2>&1 | tail -1 | cut -c1-200)
-              say "Format épinglage $f / $s : $R"
-            done
-          done
-          for s in s3_vless_reality s4_vmess_ws s5_shadowsocks s6_vless_grpc; do
-            R=$(./xray run -test -c out/$s.f0.json 2>&1 | tail -1 | cut -c1-200)
-            say "$s : $R"
-          done
-          exit 0
-
-      - name: Diagnostic du certificat (sans bloquer)
-        continue-on-error: true
-        run: |
-          set +e
-          say() { echo "$*"; echo "$*" >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; }
-          mkdir -p diag && cd diag
-          curl -fsSL -o x.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip && unzip -q -o x.zip xray
-          HOST=www.trendyrammy.com.ng; PORT=8443
-          say "Diagnostic du certificat de $HOST:$PORT"
-          say "$(echo | openssl s_client -connect $HOST:$PORT -servername $HOST 2>/dev/null | openssl x509 -noout -subject -dates | tr '\n' ' ')"
-          PIN=$(echo | openssl s_client -connect $HOST:$PORT -servername $HOST 2>/dev/null | openssl x509 -outform der | sha256sum | cut -d' ' -f1)
-          B64=$(python3 -c "import base64,sys;print(base64.b64encode(bytes.fromhex(sys.argv[1])).decode())" "$PIN")
-          say "Empreinte SHA-256 (hex) : $PIN"
-          try() {
-            cat > c.json <<EOF2
-          {"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":10811,"protocol":"socks","settings":{"udp":false}}],"outbounds":[{"protocol":"trojan","settings":{"servers":[{"address":"$HOST","port":$PORT,"password":"test"}]},"streamSettings":{"network":"ws","security":"tls","tlsSettings":{"serverName":"$HOST"$2},"wsSettings":{"path":"/","headers":{"Host":"$HOST"}}}}]}
-          EOF2
-            ./xray run -c c.json > log.txt 2>&1 &
-            XP=$!
-            sleep 3
-            curl -s -m 10 --socks5-hostname 127.0.0.1:10811 -o /dev/null https://www.gstatic.com/generate_204
-            kill $XP 2>/dev/null
-            wait $XP 2>/dev/null
-            say "Variante $1 : $(grep -E 'rror|arning|ailed' log.txt | head -2 | cut -c1-300 | tr '\n' ' ')"
-          }
-          try "sans épinglage" ""
-          try "tableau hex" ",\"pinnedPeerCertSha256\":[\"$PIN\"]"
-          try "chaîne hex" ",\"pinnedPeerCertSha256\":\"$PIN\""
-          try "tableau base64" ",\"pinnedPeerCertSha256\":[\"$B64\"]"
-          try "chaîne base64" ",\"pinnedPeerCertSha256\":\"$B64\""
-          exit 0
+          "$BT/aapt2" compile -
